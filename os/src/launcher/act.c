@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "drawui.h"
 #include "screen_video.h"
+#include "screen_music.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +73,10 @@ static void open_app(const char *id)
 	if (!strcmp(id, "video")) {
 		vid_rescan(); /* files may have been dropped on the volume */
 		scene_go("video", ""); /* real app screen (task 14) */
+		return;
+	}
+	if (!strcmp(id, "music")) {
+		scene_go("music", ""); /* real app screen */
 		return;
 	}
 	later(id, a); /* the app's own UI is a later build */
@@ -620,6 +625,8 @@ void act_fire(const char *act)
 	if (eq(cmd, "open")) { open_app(arg); return; }
 	if (video_act(cmd, arg))
 		return; /* the Video app's own acts (tabs, play, pickers, …) */
+	if (music_act(cmd, arg))
+		return; /* the Music app's own acts (pick, pause, seek) */
 	if (eq(cmd, "go")) {
 		if (eq(arg, "apps") || eq(arg, "settings")) {
 			scene_go(arg, "");

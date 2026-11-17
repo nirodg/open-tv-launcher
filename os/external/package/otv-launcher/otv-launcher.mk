@@ -16,7 +16,7 @@ define OTV_LAUNCHER_BUILD_CMDS
 	done
 	$(TARGET_CC) $(TARGET_LDFLAGS) $(@D)/obj/*.o -o $(@D)/otv-launcher \
 		-L$(STAGING_DIR)/usr/lib -lgateway -ldrm \
-		-lavformat -lavcodec -lswscale -lavutil -lm
+		-lavformat -lavcodec -lswscale -lavutil -lswresample -lm
 endef
 
 define OTV_LAUNCHER_INSTALL_TARGET_CMDS

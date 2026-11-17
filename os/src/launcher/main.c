@@ -46,10 +46,11 @@ extern const Screen home_screen;    /* screen_home.c */
 extern const Screen apps_screen;    /* screen_apps.c */
 extern const Screen settings_screen; /* screen_settings.c */
 extern const Screen video_screen;   /* screen_video.c */
+extern const Screen music_screen;   /* screen_music.c */
 
 static const Screen *const SCREENS[] = {
 	&boot_screen, &standby_screen, &home_screen, &apps_screen,
-	&settings_screen, &video_screen,
+	&settings_screen, &video_screen, &music_screen,
 };
 
 /* ── screen registry (ui.h) ────────────────────────────────────────────── */
@@ -216,6 +217,16 @@ int main(void)
 
 	sys_init();
 	act_init();
+	/* sync the launcher volume to the TV's real volume (the scard mixer
+	 * is the same knob the stock TV uses — read once at start; when the
+	 * hardware has no mixer knob, the UI state drives a software gain) */
+	int tvvol = gw_audio_volume_get();
+	if (tvvol >= 0) {
+		sv_seti("vol", tvvol);
+		fprintf(stderr, "otv: volume synced from TV: %d\n", tvvol);
+	} else {
+		gw_audio_volume_set(svi("vol"));
+	}
 	screens_register(SCREENS, (int)(sizeof(SCREENS) / sizeof(*SCREENS)));
 	scene_init();
 	gw_surface *fb = gw_display_fb();

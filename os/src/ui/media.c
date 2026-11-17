@@ -1,7 +1,10 @@
 /* ui/media.c — FFmpeg/libav decode for the Video app player.
  * Decodes forward from the last timestamp; a backward or >2 s forward jump
  * seeks to the previous keyframe first. Frames convert straight to BGRA
- * (little-endian XRGB8888, the surface layout) so no per-pixel repacking. */
+ * (little-endian XRGB8888, the surface layout) so no per-pixel repacking.
+ * Audio: the audio stream decodes alongside video and is pumped to the
+ * gateway (gw_audio_*, 48 kHz stereo S16) with the video position as the
+ * clock — each pulled video frame advances audio up to pos + lead. */
 #include "media.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,14 +12,29 @@
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
+#include "gateway/gateway.h"
+
+#define AUDIO_RATE 48000
+#define AUDIO_LEAD 0.6      /* seconds of audio kept ahead of the video */
+#define AUDIO_LATE 0.15     /* frames older than this vs the video are dropped */
 
 double media_probe_duration(const char *path)
 {
 	AVFormatContext *ctx = NULL;
-	if (avformat_open_input(&ctx, path, NULL, NULL) != 0)
+	AVDictionary *opts = NULL;
+	/* bounded probing: keep app-entry listing snappy on slow media */
+	av_dict_set(&opts, "probesize", "3000000", 0);
+	av_dict_set(&opts, "analyzeduration", "1200000", 0);
+	if (avformat_open_input(&ctx, path, NULL, &opts) != 0)
 		return 0;
+	av_dict_free(&opts);
 	double d = 0;
-	if (avformat_find_stream_info(ctx, NULL) >= 0 && ctx->duration > 0)
+	/* MP4/MP3 containers carry the duration in the header — no need for
+	 * the expensive find_stream_info decode probe */
+	if (ctx->duration > 0)
+		d = ctx->duration / (double)AV_TIME_BASE;
+	else if (avformat_find_stream_info(ctx, NULL) >= 0 && ctx->duration > 0)
 		d = ctx->duration / (double)AV_TIME_BASE;
 	avformat_close_input(&ctx);
 	return d;
@@ -36,47 +54,120 @@ struct Media {
 	bool eof;
 	uint32_t *pack;   /* fallback buffer when linesize ≠ w*4 */
 	long pack_n;
+
+	/* audio */
+	const AVCodec *acodec;
+	AVCodecContext *acdc;
+	AVFrame *aframe;
+	struct SwrContext *swr;
+	int astream;
+	int64_t a_layout;
+	int a_rate;
+	int a_fmt;
+	bool gw_audio;     /* gateway audio opened */
+	bool no_audio;     /* give up on audio entirely */
+	double a_pos;      /* last pumped audio position */
+	int16_t *abuf;     /* swr output staging */
+	int abuf_n;
+	bool fast;         /* decode video at half resolution (TV: smoother) */
 };
 
-Media *media_open(const char *path)
+static Media *media_open_mode(const char *path, int video_required)
 {
 	Media *m = calloc(1, sizeof *m);
 	if (!m)
 		return NULL;
-	if (avformat_open_input(&m->ic, path, NULL, NULL) != 0)
+	AVDictionary *opts = NULL;
+	av_dict_set(&opts, "probesize", "3000000", 0);
+	av_dict_set(&opts, "analyzeduration", "1200000", 0);
+	if (avformat_open_input(&m->ic, path, NULL, &opts) != 0)
 		goto fail;
+	av_dict_free(&opts);
 	if (avformat_find_stream_info(m->ic, NULL) < 0)
 		goto fail;
+
+	/* video stream (required by the video app, skipped for music) */
 	m->vstream = av_find_best_stream(m->ic, AVMEDIA_TYPE_VIDEO, -1, -1,
 					 &m->codec, 0);
-	if (m->vstream < 0 || !m->codec)
-		goto fail;
-	m->cdc = avcodec_alloc_context3(m->codec);
-	if (!m->cdc)
-		goto fail;
-	if (avcodec_parameters_to_context(m->cdc,
-					  m->ic->streams[m->vstream]->codecpar) < 0)
-		goto fail;
-	/* frame pts is in the stream's timebase */
-	m->cdc->pkt_timebase = m->ic->streams[m->vstream]->time_base;
-	if (avcodec_open2(m->cdc, m->codec, NULL) < 0)
-		goto fail;
+	if (m->vstream >= 0 && m->codec) {
+		m->cdc = avcodec_alloc_context3(m->codec);
+		if (m->cdc &&
+		    avcodec_parameters_to_context(m->cdc,
+				m->ic->streams[m->vstream]->codecpar) >= 0) {
+			m->cdc->pkt_timebase =
+				m->ic->streams[m->vstream]->time_base;
+			if (avcodec_open2(m->cdc, m->codec, NULL) < 0)
+				avcodec_free_context(&m->cdc);
+		} else {
+			avcodec_free_context(&m->cdc);
+		}
+	}
+	if (!m->cdc) {
+		if (video_required)
+			goto fail;
+		m->vstream = -1;
+	}
+	m->fast = !strcmp(otv_device_str("video", "decode", "full"), "half");
+
 	m->frame = av_frame_alloc();
 	m->rgb = av_frame_alloc();
 	m->pkt = av_packet_alloc();
-	if (!m->frame || !m->rgb || !m->pkt)
+	m->aframe = av_frame_alloc();
+	if (!m->frame || !m->rgb || !m->pkt || !m->aframe)
 		goto fail;
 	m->last_ts = -1;
+	m->a_pos = -1;
+
+	/* audio stream (optional; the player runs video-only without it) */
+	m->astream = av_find_best_stream(m->ic, AVMEDIA_TYPE_AUDIO, -1,
+					 m->vstream, &m->acodec, 0);
+	if (m->astream >= 0 && m->acodec) {
+		m->acdc = avcodec_alloc_context3(m->acodec);
+		if (m->acdc &&
+		    avcodec_parameters_to_context(m->acdc,
+				m->ic->streams[m->astream]->codecpar) >= 0) {
+			m->acdc->pkt_timebase =
+				m->ic->streams[m->astream]->time_base;
+			if (avcodec_open2(m->acdc, m->acodec, NULL) < 0) {
+				avcodec_free_context(&m->acdc);
+			}
+		} else {
+			avcodec_free_context(&m->acdc);
+		}
+	}
+	if (!m->acdc) {
+		m->astream = -1;
+		m->no_audio = true;
+	}
 	return m;
 fail:
 	media_close(m);
 	return NULL;
 }
 
+Media *media_open(const char *path)
+{
+	return media_open_mode(path, 1);
+}
+
+/* audio-only session (the Music app): no video decoder at all */
+Media *media_open_audio(const char *path)
+{
+	return media_open_mode(path, 0);
+}
+
 void media_close(Media *m)
 {
 	if (!m)
 		return;
+	gw_audio_close();
+	if (m->swr)
+		swr_free(&m->swr);
+	free(m->abuf);
+	if (m->aframe)
+		av_frame_free(&m->aframe);
+	if (m->acdc)
+		avcodec_free_context(&m->acdc);
 	if (m->sws)
 		sws_freeContext(m->sws);
 	if (m->pkt)
@@ -96,10 +187,15 @@ void media_close(Media *m)
 int media_w(const Media *m) { return m && m->rgb ? m->rgb->width : 0; }
 int media_h(const Media *m) { return m && m->rgb ? m->rgb->height : 0; }
 
-/* convert the decoded frame into BGRA (the surface's XRGB8888 layout) */
+/* convert the decoded frame into BGRA (the surface's XRGB8888 layout).
+ * fast mode decodes at half resolution; the player blits scaled anyway. */
 static int to_rgb(Media *m)
 {
 	int w = m->frame->width, h = m->frame->height;
+	if (m->fast) {
+		w = (w + 1) / 2;
+		h = (h + 1) / 2;
+	}
 	if (!m->rgb->data[0] || m->rgb->width != w || m->rgb->height != h) {
 		av_frame_unref(m->rgb);
 		m->rgb->format = AV_PIX_FMT_BGRA;
@@ -108,14 +204,109 @@ static int to_rgb(Media *m)
 		if (av_frame_get_buffer(m->rgb, 0) < 0)
 			return -1;
 	}
-	m->sws = sws_getCachedContext(m->sws, w, h, m->frame->format,
-				      w, h, AV_PIX_FMT_BGRA,
+	m->sws = sws_getCachedContext(m->sws, m->frame->width, m->frame->height,
+				      m->frame->format, w, h,
+				      AV_PIX_FMT_BGRA,
 				      SWS_BILINEAR, NULL, NULL, NULL);
 	if (!m->sws)
 		return -1;
 	sws_scale(m->sws, (const uint8_t *const *)m->frame->data,
-		  m->frame->linesize, 0, h, m->rgb->data, m->rgb->linesize);
+		  m->frame->linesize, 0, m->frame->height,
+		  m->rgb->data, m->rgb->linesize);
 	return 0;
+}
+
+/* ── audio ──────────────────────────────────────────────────────────────── */
+
+/* (re)build the swr context when the codec's output format changes */
+static int audio_swr(Media *m)
+{
+	int64_t lay = m->acdc->channel_layout;
+	if (!lay)
+		lay = m->acdc->channels == 1 ? AV_CH_LAYOUT_MONO
+					     : AV_CH_LAYOUT_STEREO;
+	if (m->swr && lay == m->a_layout && m->acdc->sample_rate == m->a_rate &&
+	    m->acdc->sample_fmt == m->a_fmt)
+		return 0;
+	swr_free(&m->swr);
+	m->a_layout = lay;
+	m->a_rate = m->acdc->sample_rate;
+	m->a_fmt = m->acdc->sample_fmt;
+	m->swr = swr_alloc_set_opts(NULL,
+			AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, AUDIO_RATE,
+			lay, m->a_fmt, m->a_rate, 0, NULL);
+	if (!m->swr)
+		return -1;
+	if (swr_init(m->swr) < 0) {
+		swr_free(&m->swr);
+		return -1;
+	}
+	return 0;
+}
+
+/* Drain decoded audio frames; resample to 48 kHz stereo S16 and push to the
+ * gateway. gw_audio_write blocks when the device buffer is full, which
+ * throttles the whole decode loop to roughly realtime (audio-clock sync).
+ * Frames clearly older than the video position are dropped (seek residue). */
+static void audio_pump(Media *m, double ts)
+{
+	if (m->no_audio || !m->acdc)
+		return;
+	if (!m->gw_audio) {
+		if (gw_audio_open(AUDIO_RATE, 2) != 0) {
+			m->no_audio = true;
+			fprintf(stderr, "otv: no audio device; video-only\n");
+			return;
+		}
+		m->gw_audio = true;
+	}
+	for (;;) {
+		int rc = avcodec_receive_frame(m->acdc, m->aframe);
+		if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF)
+			break;
+		if (rc < 0) {
+			m->no_audio = true;
+			break;
+		}
+		double pts;
+		if (m->aframe->pts == AV_NOPTS_VALUE) {
+			pts = m->a_pos >= 0
+				? m->a_pos + (double)m->aframe->nb_samples / AUDIO_RATE
+				: ts;
+		} else {
+			pts = m->aframe->pts * av_q2d(m->acdc->pkt_timebase);
+		}
+		if (m->a_pos >= 0 && pts < m->a_pos - AUDIO_LATE) {
+			av_frame_unref(m->aframe); /* stale (seek residue) */
+			continue;
+		}
+		if (audio_swr(m) < 0) {
+			av_frame_unref(m->aframe);
+			continue;
+		}
+		int out_n = (int)av_rescale_rnd(
+			swr_get_delay(m->swr, m->a_rate) + m->aframe->nb_samples,
+			AUDIO_RATE, m->a_rate, AV_ROUND_UP);
+		int need = out_n * 2; /* samples: interleaved stereo */
+		if (need > m->abuf_n) {
+			free(m->abuf);
+			m->abuf = malloc((size_t)need * sizeof(int16_t));
+			m->abuf_n = m->abuf ? need : 0;
+		}
+		if (!m->abuf || m->abuf_n < need) {
+			av_frame_unref(m->aframe);
+			m->no_audio = true;
+			break;
+		}
+		uint8_t *out8 = (uint8_t *)m->abuf;
+		int got = swr_convert(m->swr, &out8, out_n,
+				      (const uint8_t **)m->aframe->data,
+				      m->aframe->nb_samples);
+		if (got > 0)
+			gw_audio_write(m->abuf, got);
+		m->a_pos = pts + (double)m->aframe->nb_samples / m->a_rate;
+		av_frame_unref(m->aframe);
+	}
 }
 
 /* decode packets until a frame with pts ≥ ts is ready (or EOF) */
@@ -143,6 +334,8 @@ static bool decode_to(Media *m, double ts)
 			int pr = av_read_frame(m->ic, m->pkt);
 			if (pr < 0) {
 				avcodec_send_packet(m->cdc, NULL); /* flush */
+				if (m->acdc)
+					avcodec_send_packet(m->acdc, NULL);
 				m->eof = true;
 				break;
 			}
@@ -150,6 +343,13 @@ static bool decode_to(Media *m, double ts)
 				avcodec_send_packet(m->cdc, m->pkt);
 				av_packet_unref(m->pkt);
 				break;
+			}
+			if (m->pkt->stream_index == m->astream && m->acdc) {
+				int sr = avcodec_send_packet(m->acdc, m->pkt);
+				av_packet_unref(m->pkt);
+				if (sr == AVERROR(EAGAIN))
+					audio_pump(m, ts);
+				continue;
 			}
 			av_packet_unref(m->pkt);
 		}
@@ -164,10 +364,14 @@ const uint32_t *media_frame(Media *m, double ts)
 	if (m->last_ts >= 0 && (ts < m->last_ts || ts > m->last_ts + 2.0)) {
 		/* seek to the keyframe before the target */
 		avcodec_flush_buffers(m->cdc);
+		if (m->acdc) {
+			avcodec_flush_buffers(m->acdc);
+			m->a_pos = -1;
+		}
 		int64_t target = AV_TIME_BASE * (ts - 0.25);
 		if (target < 0)
 			target = 0;
-		if (av_seek_frame(m->ic, m->vstream, target,
+		if (av_seek_frame(m->ic, -1, target,
 				  AVSEEK_FLAG_BACKWARD) < 0)
 			return NULL;
 		m->eof = false;
@@ -176,6 +380,7 @@ const uint32_t *media_frame(Media *m, double ts)
 	}
 	if (!decode_to(m, ts))
 		return NULL;
+	audio_pump(m, ts);
 	int w = m->rgb->width;
 	if (m->rgb->linesize[0] == w * 4)
 		return (const uint32_t *)m->rgb->data[0];
@@ -193,4 +398,69 @@ const uint32_t *media_frame(Media *m, double ts)
 		       m->rgb->data[0] + (long)y * m->rgb->linesize[0],
 		       (size_t)w * 4);
 	return m->pack;
+}
+
+/* ── audio-only playback (the Music app) ────────────────────────────────── */
+
+/* feed + drain the audio decoder up to (and a little beyond) pos.
+ * Returns 1 while there is more to play, 0 at the end of the file.
+ * gw_audio_write blocks when the device buffer is full, which paces
+ * this to realtime; call from the screen tick (~10 Hz is plenty). */
+int media_audio_pull(Media *m, double pos)
+{
+	if (!m || m->no_audio || !m->acdc)
+		return 0;
+
+	/* seek backwards (or forward jump): restart the audio stream */
+	if (m->a_pos >= 0 && (pos < m->a_pos - 0.5 || pos > m->a_pos + 4.0)) {
+		avcodec_flush_buffers(m->acdc);
+		m->a_pos = -1;
+		m->eof = false;
+		int64_t target = AV_TIME_BASE * (pos - 0.1);
+		if (target < 0)
+			target = 0;
+		av_seek_frame(m->ic, -1, target, AVSEEK_FLAG_BACKWARD);
+	}
+
+	double lim = pos + AUDIO_LEAD;
+	int fed = 0;
+	while (!m->eof) {
+		int rc = av_read_frame(m->ic, m->pkt);
+		if (rc < 0) {
+			avcodec_send_packet(m->acdc, NULL);
+			m->eof = true;
+			break;
+		}
+		if (m->pkt->stream_index != m->astream) {
+			av_packet_unref(m->pkt);
+			continue;
+		}
+		int sr = avcodec_send_packet(m->acdc, m->pkt);
+		av_packet_unref(m->pkt);
+		if (sr == AVERROR(EAGAIN))
+			break;
+		fed++;
+		if (m->a_pos >= 0 && m->a_pos >= lim)
+			break;
+	}
+	audio_pump(m, lim);
+	if (!m->eof || m->a_pos >= 0)
+		return 1;
+	return 0;
+}
+
+/* silence the device immediately (pause / stop); the decode session and
+ * position are kept, and the next pull re-opens the device */
+void media_audio_stop(Media *m)
+{
+	if (!m)
+		return;
+	gw_audio_close();
+	m->gw_audio = false;
+}
+
+/* current playback position in seconds (pumped-ahead estimate) */
+double media_audio_pos(const Media *m)
+{
+	return m ? m->a_pos : 0;
 }

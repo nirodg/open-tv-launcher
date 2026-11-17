@@ -1,6 +1,7 @@
-/* ui/media.h — real video playback via the FFmpeg libraries (LGPL).
- * QEMU and real hardware decode the same way; the audio track is ignored
- * until the audio backend lands (device.conf [audio] backend). */
+/* ui/media.h — real playback via the FFmpeg libraries (LGPL).
+ * Video decodes through media_frame(); audio-only files (the Music app)
+ * play through media_audio_pull(), which streams 48 kHz stereo S16 to the
+ * gateway audio backend and paces itself on the device buffer. */
 #ifndef OTV_MEDIA_H
 #define OTV_MEDIA_H
 #include "ui.h"
@@ -16,5 +17,11 @@ void media_close(Media *m);
 const uint32_t *media_frame(Media *m, double ts); /* NULL while buffering */
 int media_w(const Media *m);
 int media_h(const Media *m);
+
+/* Audio-only sessions (Music app). */
+Media *media_open_audio(const char *path);
+int media_audio_pull(Media *m, double pos);   /* 1 = more to come, 0 = end */
+void media_audio_stop(Media *m);              /* drop the device, keep state */
+double media_audio_pos(const Media *m);       /* last streamed position (s) */
 
 #endif /* OTV_MEDIA_H */

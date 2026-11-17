@@ -56,6 +56,16 @@ void gw_input_screen_size(int *w, int *h);
 /* ── Clock (monotonic, process-relative) ─────────────────────────────── */
 float gw_now(void);                  /* seconds since process start */
 
+/* ── Audio (S16LE interleaved PCM push; backend from device.conf [audio]).
+ *    The UI decodes media audio to 48 kHz stereo S16 and pushes frames;
+ *    a backend that cannot open returns non-zero from gw_audio_open and
+ *    the player simply runs video-only. ────────────────────────────────── */
+int  gw_audio_open(int rate, int channels);   /* 0 = ok, -1 = no audio */
+int  gw_audio_write(const int16_t *pcm, int frames); /* 0 = ok */
+void gw_audio_close(void);
+int  gw_audio_volume_get(void);      /* 0..100, -1 = not supported */
+void gw_audio_volume_set(int pct);   /* 0..100 (backend maps to the mixer) */
+
 /* ── Host dev-iteration hooks (host-only backends implement these; the OS
  *    build links stubs from main.c — see gateway/hostdev/) ────────────── */
 void host_tick(int ms);              /* advance the scripted-input clock */

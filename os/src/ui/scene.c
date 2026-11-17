@@ -499,9 +499,12 @@ void scene_key(gw_key k, bool down, float now)
 	case GWK_BACK: scene_back(); break;
 	case GWK_HOME: scene_home(); break;
 	case GWK_MENU: act_fire("qp"); break;
-	case GWK_VOLUP: slide_key("vol", 5, -1); sv_seti("muted", 0); hud_show(); break;
-	case GWK_VOLDOWN: slide_key("vol", -5, -1); sv_seti("muted", 0); hud_show(); break;
-	case GWK_MUTE: sv_seti("muted", svi("muted") ? 0 : 1); hud_show(); break;
+	case GWK_VOLUP: slide_key("vol", 5, -1); sv_seti("muted", 0);
+		gw_audio_volume_set(svi("vol")); hud_show(); break;
+	case GWK_VOLDOWN: slide_key("vol", -5, -1); sv_seti("muted", 0);
+		gw_audio_volume_set(svi("vol")); hud_show(); break;
+	case GWK_MUTE: { int mu = svi("muted") ? 0 : 1; sv_seti("muted", mu);
+		gw_audio_volume_set(mu ? 0 : svi("vol")); hud_show(); break; }
 	default: break;
 	}
 }
