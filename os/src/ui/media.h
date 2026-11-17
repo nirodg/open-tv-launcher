@@ -24,4 +24,8 @@ int media_audio_pull(Media *m, double pos);   /* 1 = more to come, 0 = end */
 void media_audio_stop(Media *m);              /* drop the device, keep state */
 double media_audio_pos(const Media *m);       /* last streamed position (s) */
 
+/* ID3/container title+artist from the header (cheap: no decode). */
+void media_meta(const char *path, char *title, size_t tsz,
+		char *artist, size_t asz);
+
 #endif /* OTV_MEDIA_H */

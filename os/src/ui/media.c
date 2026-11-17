@@ -40,6 +40,40 @@ double media_probe_duration(const char *path)
 	return d;
 }
 
+/* ID3/container title+artist (parsed at open — no decode). Falls back to
+ * the stream metadata when the global tags are empty. */
+void media_meta(const char *path, char *title, size_t tsz,
+		char *artist, size_t asz)
+{
+	if (title)
+		title[0] = 0;
+	if (artist)
+		artist[0] = 0;
+	AVFormatContext *ctx = NULL;
+	AVDictionary *opts = NULL;
+	av_dict_set(&opts, "probesize", "512000", 0);
+	av_dict_set(&opts, "analyzeduration", "500000", 0);
+	if (avformat_open_input(&ctx, path, NULL, &opts) != 0)
+		return;
+	av_dict_free(&opts);
+	AVDictionaryEntry *e;
+	if (title && (e = av_dict_get(ctx->metadata, "title", NULL, 0)))
+		snprintf(title, tsz, "%s", e->value);
+	if (artist && (e = av_dict_get(ctx->metadata, "artist", NULL, 0)))
+		snprintf(artist, asz, "%s", e->value);
+	for (unsigned i = 0; i < ctx->nb_streams; i++) {
+		if (!ctx->streams[i])
+			continue;
+		if (title && !title[0] &&
+		    (e = av_dict_get(ctx->streams[i]->metadata, "title", NULL, 0)))
+			snprintf(title, tsz, "%s", e->value);
+		if (artist && !artist[0] &&
+		    (e = av_dict_get(ctx->streams[i]->metadata, "artist", NULL, 0)))
+			snprintf(artist, asz, "%s", e->value);
+	}
+	avformat_close_input(&ctx);
+}
+
 struct Media {
 	AVFormatContext *ic;
 	const AVCodec *codec;

@@ -408,7 +408,7 @@ int app_hash(const char *s)
 static const App launch[] = {
 	{ "video", "Video", "play", "red", "Watch", NULL, NULL, 0, 0, 0, 1 },
 	{ "movies", "Movies & Series", "film", "slate", "Watch", NULL, NULL, 0, 0, 0, 0 },
-	{ "music", "Music", "music", "violet", "Listen", NULL, NULL, 0, 0, 0, 0 },
+	{ "music", "Music", "music", "violet", "Listen", NULL, NULL, 0, 0, 0, 1 },
 	{ "livetv", "Live TV", "tv", "mint", "Watch", "Tuner & IPTV", "tv:guide", 0, 0, 0, 0 },
 	{ "browser", "Browser", "globe", "sky", "Tools", NULL, NULL, 0, 0, 0, 0 },
 	{ "files", "Files", "folder", "sun", "Tools", NULL, NULL, 0, 0, 0, 0 },
