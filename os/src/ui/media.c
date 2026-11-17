@@ -24,8 +24,8 @@ double media_probe_duration(const char *path)
 	AVFormatContext *ctx = NULL;
 	AVDictionary *opts = NULL;
 	/* bounded probing: keep app-entry listing snappy on slow media */
-	av_dict_set(&opts, "probesize", "3000000", 0);
-	av_dict_set(&opts, "analyzeduration", "1200000", 0);
+	av_dict_set(&opts, "probesize", "512000", 0);
+	av_dict_set(&opts, "analyzeduration", "500000", 0);
 	if (avformat_open_input(&ctx, path, NULL, &opts) != 0)
 		return 0;
 	av_dict_free(&opts);

@@ -10,6 +10,7 @@
 #include "img.h"
 #include "media.h"
 #include <dirent.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,9 +35,48 @@ static struct {
 	double t0, base_pos;
 	double end_t;      /* when pull reported EOF (auto-next countdown) */
 	float last_rd;     /* redraw throttle while playing */
+	int advance;       /* thread → UI: play the next track / stop */
 } ms;
 
 enum { M_LIST, M_NOW };
+
+static double pos_now(void); /* defined in the playback section below */
+
+/* ── audio pump thread ──────────────────────────────────────────────────────
+ * The decode+write loop lives here so UI draw stalls can never starve the
+ * sound card (underruns sound like a broken radio). The thread paces itself
+ * on gw_audio_write blocking; the UI only reads the position for drawing. */
+static pthread_t pump_thr;
+static pthread_mutex_t pump_mx = PTHREAD_MUTEX_INITIALIZER;
+static volatile int pump_run;
+
+static void *pump_main(void *arg)
+{
+	(void)arg;
+	while (pump_run) {
+		pthread_mutex_lock(&pump_mx);
+		if (ms.media && ms.playing) {
+			double pos = pos_now();
+			if (!media_audio_pull(ms.media, pos)) {
+				if (!ms.end_t)
+					ms.end_t = gw_now();
+				else if (gw_now() - ms.end_t > 1.5)
+					ms.advance = 1; /* buffer tail done */
+			}
+		}
+		pthread_mutex_unlock(&pump_mx);
+		usleep(15000);
+	}
+	return NULL;
+}
+
+static void pump_start(void)
+{
+	if (!pump_run) {
+		pump_run = 1;
+		pthread_create(&pump_thr, NULL, pump_main, NULL);
+	}
+}
 
 static char time_buf[64];
 static const char *fmt_t(int sec)
@@ -88,10 +128,12 @@ static double pos_now(void)
 
 static void stop_playback(void)
 {
+	pthread_mutex_lock(&pump_mx);
 	media_audio_stop(ms.media);
 	media_close(ms.media);
 	ms.media = NULL;
 	ms.playing = false;
+	pthread_mutex_unlock(&pump_mx);
 }
 
 static void start_track(int i, double from)
@@ -99,13 +141,17 @@ static void start_track(int i, double from)
 	if (i < 0 || i >= ms.n)
 		return;
 	stop_playback();
+	pthread_mutex_lock(&pump_mx);
 	ms.idx = i;
 	ms.media = media_open_audio(ms.list[i].path);
 	ms.base_pos = from;
 	ms.t0 = gw_now();
 	ms.playing = ms.media != NULL;
 	ms.end_t = 0;
+	ms.advance = 0;
+	pthread_mutex_unlock(&pump_mx);
 	ms.view = M_NOW;
+	pump_start();
 	if (!ms.media)
 		toast("Can't play this file", "info");
 	scene_refresh();
@@ -113,23 +159,30 @@ static void start_track(int i, double from)
 
 static void toggle_pause(void)
 {
-	if (!ms.media)
+	pthread_mutex_lock(&pump_mx);
+	if (!ms.media) {
+		pthread_mutex_unlock(&pump_mx);
 		return;
+	}
 	if (ms.playing) {
 		ms.base_pos = pos_now();
 		ms.playing = false;
 		media_audio_stop(ms.media); /* silence the device immediately */
 	} else {
 		ms.t0 = gw_now();
-		ms.playing = true; /* the next pull re-opens the device */
+		ms.playing = true; /* the pump re-opens the device */
 	}
+	pthread_mutex_unlock(&pump_mx);
 	scene_refresh();
 }
 
 static void seek_by(double dt)
 {
-	if (!ms.media)
+	pthread_mutex_lock(&pump_mx);
+	if (!ms.media) {
+		pthread_mutex_unlock(&pump_mx);
 		return;
+	}
 	double pos = pos_now() + dt;
 	if (pos < 0)
 		pos = 0;
@@ -139,6 +192,7 @@ static void seek_by(double dt)
 	ms.t0 = gw_now();
 	ms.end_t = 0;
 	/* media_audio_pull notices the jump and re-seeks the stream */
+	pthread_mutex_unlock(&pump_mx);
 	scene_request_redraw();
 }
 
@@ -280,7 +334,7 @@ static bool music_back(void)
 
 static void music_tick(float now)
 {
-	if (ms.view != M_NOW || !ms.playing || !ms.media)
+	if (ms.view != M_NOW || !ms.playing)
 		return;
 	double pos = pos_now();
 	if (ms.list[ms.idx].dur > 0 && pos > ms.list[ms.idx].dur + 2) {
@@ -293,18 +347,15 @@ static void music_tick(float now)
 		}
 		return;
 	}
-	if (!media_audio_pull(ms.media, pos)) {
-		if (!ms.end_t)
-			ms.end_t = now;
-		else if (now - ms.end_t > 1.5) { /* let the buffer tail play out */
-			if (ms.idx + 1 < ms.n)
-				start_track(ms.idx + 1, 0);
-			else {
-				ms.playing = false;
-				scene_refresh();
-			}
-			return;
+	if (ms.advance) { /* the pump thread reached the end */
+		ms.advance = 0;
+		if (ms.idx + 1 < ms.n)
+			start_track(ms.idx + 1, 0);
+		else {
+			ms.playing = false;
+			scene_refresh();
 		}
+		return;
 	}
 	if (now - ms.last_rd > 0.25) {
 		ms.last_rd = now;
