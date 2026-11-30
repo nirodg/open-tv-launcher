@@ -66,6 +66,23 @@ void gw_audio_close(void);
 int  gw_audio_volume_get(void);      /* 0..100, -1 = not supported */
 void gw_audio_volume_set(int pct);   /* 0..100 (backend maps to the mixer) */
 
+/* ── Compressed offload (the Novatek audio DSP behind /dev/snd/comprC2D1).
+ *    Feed whole compressed frames (MP3/AAC) and the DSP decodes them: no A7
+ *    cycles, no swresample, exactly the path the stock player uses. Optional:
+ *    a build/board without the node reports 0 from _enabled() and the caller
+ *    keeps decoding in software. ────────────────────────────────────────── */
+enum { GW_AUDIO_MP3 = 2 /* SND_AUDIOCODEC_MP3 */,
+       GW_AUDIO_AAC = 6 /* SND_AUDIOCODEC_AAC */ };
+int  gw_audio_offload_enabled(void);          /* config + node present */
+int  gw_audio_offload_open(int codec, int rate, int channels, int bitrate);
+int  gw_audio_offload_write(const void *buf, size_t n); /* bytes or -1 */
+double gw_audio_offload_pos(void);            /* seconds decoded by DSP */
+int  gw_audio_offload_pending(void);          /* bytes still queued */
+int  gw_audio_offload_healthy(void);          /* 0 = stalled: fall back */
+int  gw_audio_offload_active(void);           /* 1 while the DSP is held */
+int  gw_audio_offload_reset(void);            /* flush + restart (seek) */
+void gw_audio_offload_close(void);
+
 /* ── Host dev-iteration hooks (host-only backends implement these; the OS
  *    build links stubs from main.c — see gateway/hostdev/) ────────────── */
 void host_tick(int ms);              /* advance the scripted-input clock */

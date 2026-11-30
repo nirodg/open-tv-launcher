@@ -104,7 +104,63 @@ struct Media {
 	int16_t *abuf;     /* swr output staging */
 	int abuf_n;
 	bool fast;         /* decode video at half resolution (TV: smoother) */
+
+	/* DSP compressed passthrough (MP3 straight to the audio decoder) */
+	bool offload;      /* this session feeds the DSP, not the PCM device */
+	bool offload_dead; /* tried, stalled/failed: stay in software */
+	int offl_rate, offl_ch, offl_br; /* params, kept for pause/resume */
 };
+
+/* ── DSP passthrough (MP3 frames straight to the Novatek decoder) ──────── */
+
+/* the DSP has no mixer of its own: when the user wants attenuation we stay
+ * on the decode+PCM path, whose software gain is audible */
+static int offload_vol_ok(void)
+{
+	int v = gw_audio_volume_get();
+	return v < 0 || v >= 100;
+}
+
+static void offload_disable(Media *m, const char *why)
+{
+	gw_audio_offload_close();
+	m->offload = false;
+	m->offload_dead = true;
+	fprintf(stderr, "otv: music: offload off (%s); software decode\n", why);
+}
+
+static int offload_start(Media *m)
+{
+	if (m->offload_dead || !m->acdc || !m->acodec)
+		return -1;
+	if (!gw_audio_offload_enabled())
+		return -1;
+	if (m->acodec->id != AV_CODEC_ID_MP3)
+		return -1;   /* only self-framing MP3 for now (no ADTS packing) */
+	if (!offload_vol_ok())
+		return -1;
+	m->offl_ch = m->acdc->channels > 2 ? 2 : m->acdc->channels;
+	if (m->offl_ch < 1)
+		m->offl_ch = 2;
+	m->offl_rate = m->acdc->sample_rate > 0 ? m->acdc->sample_rate : 48000;
+	m->offl_br = m->acdc->bit_rate > 0 ? (int)m->acdc->bit_rate : 192000;
+	if (gw_audio_offload_open(GW_AUDIO_MP3, m->offl_rate, m->offl_ch,
+				  m->offl_br) != 0)
+		return -1;
+	m->offload = true;
+	return 0;
+}
+
+/* (re)acquire the DSP after a pause closed it */
+static int offload_reopen(Media *m)
+{
+	if (m->offload_dead)
+		return -1;
+	if (gw_audio_offload_open(GW_AUDIO_MP3, m->offl_rate, m->offl_ch,
+				  m->offl_br) != 0)
+		return -1;
+	return 0;
+}
 
 static Media *media_open_mode(const char *path, int video_required)
 {
@@ -187,13 +243,20 @@ Media *media_open(const char *path)
 /* audio-only session (the Music app): no video decoder at all */
 Media *media_open_audio(const char *path)
 {
-	return media_open_mode(path, 0);
+	Media *m = media_open_mode(path, 0);
+	if (!m)
+		return NULL;
+	/* native path: the DSP decodes, the A7 only demuxes */
+	if (offload_start(m) == 0)
+		fprintf(stderr, "otv: music: DSP offload active\n");
+	return m;
 }
 
 void media_close(Media *m)
 {
 	if (!m)
 		return;
+	gw_audio_offload_close();
 	gw_audio_close();
 	if (m->swr)
 		swr_free(&m->swr);
@@ -436,6 +499,86 @@ const uint32_t *media_frame(Media *m, double ts)
 
 /* ── audio-only playback (the Music app) ────────────────────────────────── */
 
+/* DSP passthrough pull: demux MP3 frames and hand them to the decoder.
+ * Pacing comes from the device ring (write blocks while it is full) and the
+ * position from the packet timestamps, so the screen keeps its wall clock. */
+static int audio_pull_offload(Media *m, double pos)
+{
+	/* pause closed the device: take it back before judging its health */
+	if (!gw_audio_offload_active()) {
+		if (offload_reopen(m) != 0) {
+			offload_disable(m, "reopen");
+			m->a_pos = -1;
+			return 1;
+		}
+	}
+	/* the watchdog noticed the DSP is not consuming: hand the rest of the
+	 * session to the software decoder, from where we actually are */
+	if (!gw_audio_offload_healthy()) {
+		offload_disable(m, "DSP stalled");
+		avcodec_flush_buffers(m->acdc);
+		m->eof = false;
+		m->a_pos = -1;
+		int64_t t = (int64_t)(AV_TIME_BASE * (pos - 0.25));
+		av_seek_frame(m->ic, -1, t < 0 ? 0 : t, AVSEEK_FLAG_BACKWARD);
+		return 1;
+	}
+	/* keep the mixer path when the user dims the volume */
+	if (!offload_vol_ok()) {
+		offload_disable(m, "volume < 100");
+		m->a_pos = -1;
+		m->eof = false;
+		int64_t t = (int64_t)(AV_TIME_BASE * (pos - 0.25));
+		av_seek_frame(m->ic, -1, t < 0 ? 0 : t, AVSEEK_FLAG_BACKWARD);
+		return 1;
+	}
+
+	AVRational tb = m->ic->streams[m->astream]->time_base;
+	if (m->a_pos >= 0 && (pos < m->a_pos - 0.5 || pos > m->a_pos + 4.0)) {
+		int64_t t = (int64_t)(AV_TIME_BASE * (pos - 0.25));
+		if (av_seek_frame(m->ic, -1, t < 0 ? 0 : t,
+				  AVSEEK_FLAG_BACKWARD) >= 0) {
+			m->eof = false;
+			m->a_pos = -1;
+			if (gw_audio_offload_reset() != 0) {
+				offload_disable(m, "reopen after seek");
+				return 1;
+			}
+		}
+	}
+
+	double lim = pos + AUDIO_LEAD;
+	while (!m->eof) {
+		if (av_read_frame(m->ic, m->pkt) < 0) {
+			m->eof = true;
+			break;
+		}
+		if (m->pkt->stream_index != m->astream) {
+			av_packet_unref(m->pkt);
+			continue;
+		}
+		double pts = m->pkt->pts != AV_NOPTS_VALUE
+			? m->pkt->pts * av_q2d(tb) : m->a_pos;
+		if (pts > lim) { /* enough buffered: let the DSP catch up */
+			av_packet_unref(m->pkt);
+			break;
+		}
+		if (gw_audio_offload_write(m->pkt->data,
+					   (size_t)m->pkt->size) < 0) {
+			av_packet_unref(m->pkt);
+			offload_disable(m, "write failed");
+			m->a_pos = -1;
+			return 1;
+		}
+		if (m->a_pos < 0 || pts > m->a_pos)
+			m->a_pos = pts + 0.026; /* one MPEG frame */
+		av_packet_unref(m->pkt);
+	}
+	if (m->eof)
+		return gw_audio_offload_pending() > 0 ? 1 : 0;
+	return 1;
+}
+
 /* feed + drain the audio decoder up to (and a little beyond) pos.
  * Returns 1 while there is more to play, 0 at the end of the file.
  * gw_audio_write blocks when the device buffer is full, which paces
@@ -444,6 +587,9 @@ int media_audio_pull(Media *m, double pos)
 {
 	if (!m || m->no_audio || !m->acdc)
 		return 0;
+
+	if (m->offload)
+		return audio_pull_offload(m, pos);
 
 	/* seek backwards (or forward jump): restart the audio stream */
 	if (m->a_pos >= 0 && (pos < m->a_pos - 0.5 || pos > m->a_pos + 4.0)) {
@@ -489,6 +635,7 @@ void media_audio_stop(Media *m)
 {
 	if (!m)
 		return;
+	gw_audio_offload_close();
 	gw_audio_close();
 	m->gw_audio = false;
 }
