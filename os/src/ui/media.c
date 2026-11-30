@@ -117,6 +117,10 @@ struct Media {
  * on the decode+PCM path, whose software gain is audible */
 static int offload_vol_ok(void)
 {
+	/* explicit full-scale test: prove the DSP path regardless of volume */
+	if (!strcmp(otv_device_str("audio", "offload_ignore_volume", "off"),
+		    "on"))
+		return 1;
 	int v = gw_audio_volume_get();
 	return v < 0 || v >= 100;
 }
