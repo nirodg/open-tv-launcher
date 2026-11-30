@@ -65,6 +65,7 @@ int  gw_audio_write(const int16_t *pcm, int frames); /* 0 = ok */
 void gw_audio_close(void);
 int  gw_audio_volume_get(void);      /* 0..100, -1 = not supported */
 void gw_audio_volume_set(int pct);   /* 0..100 (backend maps to the mixer) */
+int  gw_audio_volume_gain(void);     /* software gain in effect (100 = none) */
 
 /* ── Compressed offload (the Novatek audio DSP behind /dev/snd/comprC2D1).
  *    Feed whole compressed frames (MP3/AAC) and the DSP decodes them: no A7

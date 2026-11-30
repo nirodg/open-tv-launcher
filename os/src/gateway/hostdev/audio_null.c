@@ -20,6 +20,7 @@ void gw_audio_close(void) {}
 
 int gw_audio_volume_get(void) { return -1; }
 void gw_audio_volume_set(int pct) { (void)pct; }
+int gw_audio_volume_gain(void) { return 100; }
 
 /* no DSP compressed offload on this backend: callers keep decoding */
 int gw_audio_offload_enabled(void) { return 0; }

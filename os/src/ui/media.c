@@ -18,6 +18,9 @@
 #define AUDIO_RATE 48000
 #define AUDIO_LEAD 0.6      /* seconds of audio kept ahead of the video */
 #define AUDIO_LATE 0.15     /* frames older than this vs the video are dropped */
+/* the DSP ring holds seconds, not milliseconds: keep a deep cushion so a
+ * descheduled UI thread cannot starve the decoder */
+#define OFFLOAD_LEAD 2.0
 
 double media_probe_duration(const char *path)
 {
@@ -122,7 +125,9 @@ static int offload_vol_ok(void)
 		    "on"))
 		return 1;
 	int v = gw_audio_volume_get();
-	return v < 0 || v >= 100;
+	if (v < 0)
+		v = gw_audio_volume_gain();  /* software path: the stored volume */
+	return v >= 100;
 }
 
 static void offload_disable(Media *m, const char *why)
@@ -152,6 +157,7 @@ static int offload_start(Media *m)
 				  m->offl_br) != 0)
 		return -1;
 	m->offload = true;
+	m->a_pos = 0;   /* packet-relative position from here on */
 	return 0;
 }
 
@@ -551,7 +557,7 @@ static int audio_pull_offload(Media *m, double pos)
 		}
 	}
 
-	double lim = pos + AUDIO_LEAD;
+	double lim = pos + OFFLOAD_LEAD;
 	while (!m->eof) {
 		if (av_read_frame(m->ic, m->pkt) < 0) {
 			m->eof = true;
