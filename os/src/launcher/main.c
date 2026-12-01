@@ -232,13 +232,17 @@ int main(void)
 	gw_surface *fb = gw_display_fb();
 	gw_input_event ev[8];
 	float last = now_sec();
+	int anim = 0;	/* a redraw is wanted again immediately */
 	for (;;) {
 		float now = now_sec();
 		/* feed the host layer the real frame delta (the keyscript clock
 		 * tracks this — a fixed step drifts when draws are slow) */
 		host_tick((int)((now - last) * 1000.0f + 0.5f));
 		last = now;
-		int n = gw_input_poll(ev, 8, 16);
+		/* While something is animating, do not sit in poll(): a 16 ms
+		 * timeout there is dead time on top of every frame. Idle keeps
+		 * the long wait — input wakes it instantly either way. */
+		int n = gw_input_poll(ev, 8, anim ? 0 : 16);
 		for (int i = 0; i < n; i++) {
 			if (ev[i].pointer)
 				scene_pointer(ev[i].x, ev[i].y, ev[i].down,
@@ -249,11 +253,15 @@ int main(void)
 		now = now_sec();
 		scene_tick(now);
 		float next_wake;
-		if (!scene_dirty(now, &next_wake))
+		if (!scene_dirty(now, &next_wake)) {
+			anim = 0;
 			continue;
+		}
 		scene_draw(fb, now);
 		gw_display_present();
 		gw_display_damage(0, 0, fb->w, fb->h);
+		/* a fast wake means the scene wants another frame right away */
+		anim = next_wake > 0 && next_wake < 0.25f;
 	}
 	return 0;
 }

@@ -2,8 +2,35 @@
  * Faithful port of prototype/index.html core: score()/move()/setFocus/
  * restoreFocus/bump, openLayer/closeLayer, go/back/refresh, toast/hud timers.
  * Layout space is 1920×1080; nodes carry rects identical to the drawn visuals. */
+#define _GNU_SOURCE
 #include "ui.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+/* ── per-section draw profiler (OTV_PROF=1) ──────────────────────────────
+ * frame time is dominated by the CPU rasteriser, not by the GPU (upload and
+ * swap are a few ms), so we need to know which draw stage eats the budget. */
+static double prof_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static int prof_on(void)
+{
+	static int on = -1;
+	if (on < 0)
+		on = getenv("OTV_PROF") != NULL;
+	return on;
+}
+
+static struct {
+	double wall, screen, layers, hud, effects, cursor;
+	double last_print;
+	unsigned frames;
+} prof;
 
 #define MAX_LAYERS 8
 #define HIST_MAX 16
@@ -582,10 +609,21 @@ void scene_tick(float now)
 
 void scene_mark_dirty(void) { g_dirty = true; }
 
+static int bench = -1;
+
 bool scene_dirty(float now, float *next_wake)
 {
 	(void)now;
 	*next_wake = 0.25f;
+	/* OTV_BENCH=1 repaints every frame: measures sustained animation cost
+	 * (the honest number — an idle launcher draws nothing at all) */
+	if (bench < 0)
+		bench = getenv("OTV_BENCH") != NULL;
+	if (bench) {
+		g_dirty = false;
+		*next_wake = 0.016f;
+		return true;
+	}
 	if (g_dirty) {
 		g_dirty = false;
 		*next_wake = 0.016f;
@@ -599,7 +637,46 @@ bool scene_dirty(float now, float *next_wake)
 /* ── effects (applyEffects): backlight dim, night light, colour temp ───── */
 void scene_effects(gw_surface *s)
 {
+	/* Compose the three tints into one src-over colour, then let the display
+	 * backend mix it during compositing (GPU: free). Only fall back to a
+	 * full-screen CPU alpha blend when the backend says it can't. */
+	float tr = 0, tg = 0, tb = 0, ta = 0;
+	int any = 0;
+#define TINT_OVER(r_, g_, b_, a_) do {						\
+	float na = (a_) + ta * (1 - (a_));					\
+	if (na > 0.0001f) {							\
+		tr = ((r_) * (a_) + tr * ta * (1 - (a_))) / na;			\
+		tg = ((g_) * (a_) + tg * ta * (1 - (a_))) / na;			\
+		tb = ((b_) * (a_) + tb * ta * (1 - (a_))) / na;			\
+	}									\
+	ta = na;								\
+	any = 1;								\
+} while (0)
+
 	int bl = svi("backlight");
+	if (bl < 100) {
+		float a = (100 - bl) * 0.65f / 100;
+		TINT_OVER(0.f, 0.f, 0.f, a);
+	}
+	if (sv_true("nightLight")) {
+		float a = 0.06f + svi("nightStr") * 0.0024f;
+		TINT_OVER(255.f / 255, 150.f / 255, 60.f / 255, a);
+	}
+	if (!strcmp(sv("colorTemp"), "Warm"))
+		TINT_OVER(255.f / 255, 176.f / 255, 102.f / 255, 0.35f);
+	else if (!strcmp(sv("colorTemp"), "Cool"))
+		TINT_OVER(127.f / 255, 178.f / 255, 255.f / 255, 0.35f);
+#undef TINT_OVER
+
+	if (!any)
+		return;
+	if (gw_display_tint((int)(tr * 255 + 0.5f), (int)(tg * 255 + 0.5f),
+			    (int)(tb * 255 + 0.5f), (int)(ta * 255 + 0.5f)))
+		return;
+
+	/* software path (drm/null backends): replay the layers as alpha fills */
+	if (ta <= 0)
+		return;
 	if (bl < 100) {
 		Col c = { 0, 0, 0, (uint8_t)((100 - bl) * 0.65f * 255 / 100) };
 		gfx_fill(s, rrect(0, 0, s->w, s->h), c);
@@ -710,7 +787,12 @@ static void cursor_draw(gw_surface *s)
 
 void scene_draw(gw_surface *s, float now)
 {
+	double t0 = prof_on() ? prof_ms() : 0, t1;
+
 	draw_wallpaper(s);
+	t1 = prof_on() ? prof_ms() : 0;
+	if (prof_on())
+		prof.wall = t1 - t0;
 
 	/* screen enter: 260 ms fade (the slight scale of the prototype is
 	 * skipped — a full-screen re-render per frame is too costly here) */
@@ -729,16 +811,50 @@ void scene_draw(gw_surface *s, float now)
 	if (scr->draw)
 		scr->draw(s, scr, now);
 	gfx_set_alpha(1);
+	t0 = prof_on() ? prof_ms() : 0;
+	if (prof_on())
+		prof.screen = t0 - t1;
 
 	/* overlays draw their own scrims */
 	for (int i = 0; i < nlayers; i++)
 		if (layers[i]->draw)
 			layers[i]->draw(s, layers[i], now);
+	t1 = prof_on() ? prof_ms() : 0;
+	if (prof_on())
+		prof.layers = t1 - t0;
 
 	if (toast_on())
 		draw_toast(s, now);
 	if (hud_on_now())
 		draw_hud(s, now);
+	t0 = prof_on() ? prof_ms() : 0;
+	if (prof_on())
+		prof.hud = t0 - t1;
+
 	scene_effects(s);
+	t1 = prof_on() ? prof_ms() : 0;
+	if (prof_on())
+		prof.effects = t1 - t0;
+
 	cursor_draw(s); /* the pointer is ours to draw (tablet devices) */
+	if (!prof_on())
+		return;
+	gfx_prof_frame();
+
+	double t2 = prof_ms();
+	prof.cursor = t2 - t1;
+	prof.frames++;
+	if (t2 - prof.last_print < 2000)
+		return;
+	prof.last_print = t2;
+	fprintf(stderr,
+		"otv: prof screen=%s wall=%.1f draw=%.1f layers=%.1f hud=%.1f "
+		"effects=%.1f cursor=%.1f total=%.1fms (%.1f fps)\n",
+		cur_id, prof.wall, prof.screen, prof.layers, prof.hud,
+		prof.effects, prof.cursor,
+		prof.wall + prof.screen + prof.layers + prof.hud + prof.effects +
+			prof.cursor,
+		prof.frames / 2.0);
+	prof.frames = 0;
+	gfx_prof_dump();
 }

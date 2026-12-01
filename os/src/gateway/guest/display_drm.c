@@ -259,6 +259,12 @@ void gw_display_present(void)
 	push_front();
 }
 
+int gw_display_tint(int r, int g, int b, int a)
+{
+	(void)r; (void)g; (void)b; (void)a;
+	return 0;	/* CPU blends the dim into the dumb buffer */
+}
+
 void gw_display_damage(int x, int y, int w, int h)
 {
 	/* the flip path pushes the whole frame in present(); in the no-flip

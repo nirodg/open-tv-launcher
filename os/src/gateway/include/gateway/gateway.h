@@ -25,6 +25,11 @@ void gw_display_close(void);
 gw_surface *gw_display_fb(void);         /* surface to draw into (back buffer) */
 void gw_display_present(void);           /* scanout */
 void gw_display_damage(int x, int y, int w, int h); /* hint, may be ignored */
+/* Full-screen tint the backend can apply for free while compositing (the
+ * launcher's backlight/night-light/colour-temperature dim). Returns 1 when
+ * the backend took it over — the CPU must then skip its own full-screen
+ * alpha blend. Colours and alpha are 0..255. */
+int gw_display_tint(int r, int g, int b, int a);
 
 /* ── Input (evdev → the remote-key model; pointer for mouse/touch) ────── */
 typedef enum {

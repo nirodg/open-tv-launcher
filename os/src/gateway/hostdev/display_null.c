@@ -51,6 +51,12 @@ void gw_display_present(void)
 		fwrite(surf.pix, surf.stride, surf.h, shot);
 }
 
+int gw_display_tint(int r, int g, int b, int a)
+{
+	(void)r; (void)g; (void)b; (void)a;
+	return 0;	/* headless: the dump must contain the dim */
+}
+
 void gw_display_damage(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
 
 void gw_display_close(void)

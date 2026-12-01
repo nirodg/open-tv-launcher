@@ -1,10 +1,74 @@
 /* ui/gfx.c — CPU rasterizer: rounded rects with analytic AA, gradients,
  * blits, icons. Same primitives the future GLES2 backend will expose. */
+#define _POSIX_C_SOURCE 200809L
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
 #include "ui.h"
 #include "stb/stb_image.h"
+#include <time.h>
+
+/* ── primitive profiler (OTV_PROF=1) ─────────────────────────────────────
+ * Repaint cost is dominated by the CPU rasteriser, so time each primitive and
+ * print a per-primitive breakdown next to the scene profiler. Gated on the
+ * env var, so the normal path is untouched. */
+#define GP_MAX 10
+/* cur = frame in progress, lms/lcalls = the last finished frame, so the
+ * printed breakdown lines up with the scene profiler's last-frame numbers */
+static struct { const char *n; double ms, lms; unsigned calls, lcalls; } gp[GP_MAX];
+static int gp_n;
+
+int gfx_prof_on(void)
+{
+	static int on = -1;
+	if (on < 0)
+		on = getenv("OTV_PROF") != NULL;
+	return on;
+}
+
+double gfx_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+void gfx_prof_add(const char *name, double ms)
+{
+	for (int i = 0; i < gp_n; i++)
+		if (gp[i].n == name) {
+			gp[i].ms += ms;
+			gp[i].calls++;
+			return;
+		}
+	if (gp_n < GP_MAX) {
+		gp[gp_n].n = name;
+		gp[gp_n].ms = ms;
+		gp[gp_n].calls = 1;
+		gp_n++;
+	}
+}
+
+void gfx_prof_frame(void)
+{
+	for (int i = 0; i < gp_n; i++) {
+		gp[i].lms = gp[i].ms;
+		gp[i].lcalls = gp[i].calls;
+		gp[i].ms = 0;
+		gp[i].calls = 0;
+	}
+}
+
+void gfx_prof_dump(void)
+{
+	if (!gp_n)
+		return;
+	fprintf(stderr, "otv: prim");
+	for (int i = 0; i < gp_n; i++)
+		if (gp[i].lcalls)
+			fprintf(stderr, " %s=%.1f/%u", gp[i].n, gp[i].lms, gp[i].lcalls);
+	fprintf(stderr, "\n");
+}
 
 static float g_alpha = 1.0f;
 void gfx_set_alpha(float m) { g_alpha = m; }
@@ -65,7 +129,7 @@ void gfx_clear(gw_surface *s, Col c)
 			put(s, x, y, px);
 }
 
-void gfx_fill(gw_surface *s, R rr, Col c)
+static void gfx_fill_raw(gw_surface *s, R rr, Col c)
 {
 	c.a = mul_a(c.a);
 	if (c.a == 0)
@@ -76,12 +140,41 @@ void gfx_fill(gw_surface *s, R rr, Col c)
 	if (y0 < 0) y0 = 0;
 	clip_x0(&x0); clip_y0(&y0);
 	clip_x1(&x1, s); clip_y1(&y1, s);
-	for (int y = y0; y < y1; y++)
-		for (int x = x0; x < x1; x++)
-			put(s, x, y, blend(s->pix[(size_t)y * (s->stride / 4) + x], c.r, c.g, c.b, c.a));
+	if (x1 <= x0)
+		return;
+	uint32_t stride = s->stride / 4;
+	int w = x1 - x0;
+	/* opaque fills copy one word per pixel; translucent fills do a fully
+	 * unrolled src-over without the per-pixel clip test (bounds are known
+	 * once, outside the loop) — this is the 2 Mpixel wallpaper/scrim path */
+	if (c.a == 255) {
+		uint32_t px = 0xFF000000u | ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | c.b;
+		for (int y = y0; y < y1; y++) {
+			uint32_t *row = s->pix + (size_t)y * stride + x0;
+			for (int x = 0; x < w; x++)
+				row[x] = px;
+		}
+		return;
+	}
+	uint32_t a = c.a + 1, ia = 256 - c.a;
+	uint32_t srb = (uint32_t)c.b | ((uint32_t)c.r << 16);	/* B,R packed */
+	uint32_t sg = c.g;
+	for (int y = y0; y < y1; y++) {
+		uint32_t *row = s->pix + (size_t)y * stride + x0;
+		for (int x = 0; x < w; x++) {
+			uint32_t d = row[x];
+			uint32_t br = ((srb * a + (d & 0x00FF00FFu) * ia) >> 8) & 0x00FF00FFu;
+			uint32_t gg = ((sg * a + ((d >> 8) & 0xFFu) * ia) >> 8) & 0xFFu;
+			row[x] = 0xFF000000u | br | (gg << 8);
+		}
+	}
 }
 
-/* rounded-rect SDF coverage */
+/* rounded-rect SDF coverage.
+ * The sqrt term is only non-zero when BOTH qx and qy are positive, i.e. in
+ * the four corner squares. Everywhere else the distance is just max(qx,qy),
+ * so we skip the sqrtf — that is the single hottest operation in the whole
+ * rasteriser (a 392x240 tile is ~94k pixels and only ~3k are in corners). */
 static inline float sd_rrect(float px, float py, R r, float rad)
 {
 	float cx = r.x + r.w / 2, cy = r.y + r.h / 2;
@@ -90,8 +183,15 @@ static inline float sd_rrect(float px, float py, R r, float rad)
 	if (rad > hh) rad = hh;
 	float qx = fabsf(px - cx) - (hw - rad);
 	float qy = fabsf(py - cy) - (hh - rad);
+	if (qx <= 0 && qy <= 0) {
+		float m = qx > qy ? qx : qy;
+		return m - rad;
+	}
+	float m = qx > qy ? qx : qy;
+	if (m < 0)
+		m = 0;
 	float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
-	return fminf(qx > qy ? qx : qy, 0) + sqrtf(ax * ax + ay * ay) - rad;
+	return m + sqrtf(ax * ax + ay * ay) - rad;
 }
 
 static inline float cov(float sd, float w)
@@ -102,7 +202,34 @@ static inline float cov(float sd, float w)
 	return c;
 }
 
-void gfx_rrect(gw_surface *s, R r, float rad, Col c)
+/* Row span that lies strictly inside a rounded rect eroded by `e`.
+ * Coverage is exactly 1 there (sd <= -e/2), so callers can skip the SDF,
+ * the corner sqrt and the clip test for the bulk of a tile. Returns 0 when
+ * the row has no such span. */
+static int erode_span(int y, R r, float rad, float e, float *sx0, float *sx1)
+{
+	R er = rrect(r.x + e, r.y + e, r.w - 2 * e, r.h - 2 * e);
+	if (er.w <= 0 || er.h <= 0)
+		return 0;
+	float erd = rad - e;
+	if (erd < 0) erd = 0;
+	if (erd > er.w / 2) erd = er.w / 2;
+	if (erd > er.h / 2) erd = er.h / 2;
+	float fy = y + 0.5f, dy = 0;
+	float s0 = er.y + erd, s1 = er.y + er.h - erd;
+	if (fy < s0)
+		dy = s0 - fy;
+	else if (fy > s1)
+		dy = fy - s1;
+	if (dy >= erd)
+		return 0;
+	float dx = erd - sqrtf(erd * erd - dy * dy);
+	*sx0 = er.x + dx;
+	*sx1 = er.x + er.w - dx;
+	return *sx1 > *sx0;
+}
+
+static void gfx_rrect_raw(gw_surface *s, R r, float rad, Col c)
 {
 	c.a = mul_a(c.a);
 	if (c.a == 0)
@@ -114,13 +241,28 @@ void gfx_rrect(gw_surface *s, R r, float rad, Col c)
 	clip_x0(&x0); clip_y0(&y0);
 	clip_x1(&x1, s); clip_y1(&y1, s);
 	uint32_t stride = s->stride / 4;
+	uint8_t ca = c.a;
 	for (int y = y0; y < y1; y++) {
-		for (int x = x0; x < x1; x++) {
+		float sa0, sa1;
+		int have = erode_span(y, r, rad, 1.0f, &sa0, &sa1);
+		int ix0 = have ? (int)ceilf(sa0) : 0;
+		int ix1 = have ? (int)floorf(sa1) : 0;
+		if (ix0 < x0) ix0 = x0;
+		if (ix1 > x1) ix1 = x1;
+		int x = x0;
+		if (ix1 > ix0) {
+			for (; x < ix0; x++) {
+				float sd = sd_rrect(x + 0.5f, y + 0.5f, r, rad);
+				uint8_t sa = (uint8_t)(ca * cov(sd, 1.0f) + 0.5f);
+				if (sa)
+					put(s, x, y, blend(s->pix[(size_t)y * stride + x], c.r, c.g, c.b, sa));
+			}
+			for (; x < ix1; x++)
+				s->pix[(size_t)y * stride + x] = gfx_blend_px(s->pix[(size_t)y * stride + x], c.r, c.g, c.b, ca);
+		}
+		for (; x < x1; x++) {
 			float sd = sd_rrect(x + 0.5f, y + 0.5f, r, rad);
-			float a = cov(sd, 1.0f);
-			if (a <= 0)
-				continue;
-			uint8_t sa = (uint8_t)(c.a * a + 0.5f);
+			uint8_t sa = (uint8_t)(ca * cov(sd, 1.0f) + 0.5f);
 			if (sa)
 				put(s, x, y, blend(s->pix[(size_t)y * stride + x], c.r, c.g, c.b, sa));
 		}
@@ -128,7 +270,7 @@ void gfx_rrect(gw_surface *s, R r, float rad, Col c)
 }
 
 /* filled rounded rect with a 135° two-stop gradient (app tiles) */
-void gfx_rrect_g2(gw_surface *s, R r, float rad, Grad g)
+static void gfx_rrect_g2_raw(gw_surface *s, R r, float rad, Grad g)
 {
 	if (g_alpha == 0)
 		return;
@@ -138,25 +280,61 @@ void gfx_rrect_g2(gw_surface *s, R r, float rad, Grad g)
 	if (y0 < 0) y0 = 0;
 	clip_x0(&x0); clip_y0(&y0);
 	clip_x1(&x1, s); clip_y1(&y1, s);
+	if (x1 <= x0)
+		return;
 	uint32_t stride = s->stride / 4;
 	float denom = (r.w + r.h > 1 ? r.w + r.h : 1);
+	float inv = 1.0f / denom;
+	float sdr = (g.r2 - g.r1) * inv, sdg = (g.g2 - g.g1) * inv, sdb = (g.b2 - g.b1) * inv;
+	uint8_t solid = (uint8_t)(255 * g_alpha + 0.5f);
 	for (int y = y0; y < y1; y++) {
-		for (int x = x0; x < x1; x++) {
-			float sd = sd_rrect(x + 0.5f, y + 0.5f, r, rad);
-			float a = cov(sd, 1.0f);
-			if (a <= 0)
-				continue;
-			float t = ((x - r.x) + (y - r.y)) / denom;
-			float dr = g.r1 + (g.r2 - g.r1) * t;
-			float dg = g.g1 + (g.g2 - g.g1) * t;
-			float db = g.b1 + (g.b2 - g.b1) * t;
-			uint8_t sa = (uint8_t)(255 * g_alpha * a + 0.5f);
-			put(s, x, y, blend(s->pix[(size_t)y * stride + x], (uint8_t)dr, (uint8_t)dg, (uint8_t)db, sa));
+		float fy = y + 0.5f;
+		float t = ((x0 - r.x) + (y - r.y)) * inv;
+		float fr = g.r1 + (g.r2 - g.r1) * t;
+		float fg = g.g1 + (g.g2 - g.g1) * t;
+		float fb = g.b1 + (g.b2 - g.b1) * t;
+		/* interior span: full coverage, no SDF at all */
+		float sa0, sa1;
+		int have = erode_span(y, r, rad, 1.0f, &sa0, &sa1);
+		int ix0 = have ? (int)ceilf(sa0) : 0;
+		int ix1 = have ? (int)floorf(sa1) : 0;
+		if (ix0 < x0) ix0 = x0;
+		if (ix1 > x1) ix1 = x1;
+		uint32_t *row = s->pix + (size_t)y * stride;
+		int x = x0;
+		if (ix1 > ix0) {
+			for (; x < ix0; x++) {
+				float sd = sd_rrect(x + 0.5f, fy, r, rad);
+				uint8_t a = (uint8_t)(255 * g_alpha * cov(sd, 1.0f) + 0.5f);
+				if (a)
+					row[x] = blend(row[x], (uint8_t)fr, (uint8_t)fg, (uint8_t)fb, a);
+				fr += sdr; fg += sdg; fb += sdb;
+			}
+			if (solid == 255) {
+				uint32_t base = 0xFF000000u;
+				for (; x < ix1; x++) {
+					row[x] = base | ((uint32_t)(fr + 0.5f) << 16) |
+						 ((uint32_t)(fg + 0.5f) << 8) | (uint32_t)(fb + 0.5f);
+					fr += sdr; fg += sdg; fb += sdb;
+				}
+			} else {
+				for (; x < ix1; x++) {
+					row[x] = blend(row[x], (uint8_t)fr, (uint8_t)fg, (uint8_t)fb, solid);
+					fr += sdr; fg += sdg; fb += sdb;
+				}
+			}
+		}
+		for (; x < x1; x++) {
+			float sd = sd_rrect(x + 0.5f, fy, r, rad);
+			uint8_t a = (uint8_t)(255 * g_alpha * cov(sd, 1.0f) + 0.5f);
+			if (a)
+				row[x] = blend(row[x], (uint8_t)fr, (uint8_t)fg, (uint8_t)fb, a);
+			fr += sdr; fg += sdg; fb += sdb;
 		}
 	}
 }
 
-void gfx_ring(gw_surface *s, R r, float rad, float w, Col c)
+static void gfx_ring_raw(gw_surface *s, R r, float rad, float w, Col c)
 {
 	c.a = mul_a(c.a);
 	if (c.a == 0)
@@ -169,8 +347,20 @@ void gfx_ring(gw_surface *s, R r, float rad, float w, Col c)
 	clip_x1(&x1, s); clip_y1(&y1, s);
 	uint32_t stride = s->stride / 4;
 	float half = w / 2;
+	/* points closer to the border than half + 0.5 get zero coverage */
+	float e = half + 1.0f;
+
 	for (int y = y0; y < y1; y++) {
+		/* x range of the transparent interior on this row */
+		float sa0, sa1;
+		int have = erode_span(y, r, rad, e, &sa0, &sa1);
+		int sx0 = have ? (int)ceilf(sa0) : 0;
+		int sx1 = have ? (int)floorf(sa1) : 0;
 		for (int x = x0; x < x1; x++) {
+			if (sx1 > sx0 && x >= sx0 && x < sx1) {
+				x = sx1 - 1;	/* jump the transparent interior */
+				continue;
+			}
 			float sd = sd_rrect(x + 0.5f, y + 0.5f, r, rad);
 			float d = fabsf(sd) - half;
 			float a = cov(d, 1.0f);
@@ -194,7 +384,7 @@ void gfx_glow(gw_surface *s, R r, float rad, Col c, float strength)
 }
 
 /* bilinear RGBA blit with tint (icons: white glyph → tinted) */
-void gfx_blit(gw_surface *s, R dst, const uint8_t *rgba, int sw, int sh, Col tint)
+static void gfx_blit_raw(gw_surface *s, R dst, const uint8_t *rgba, int sw, int sh, Col tint)
 {
 	if (!rgba || g_alpha == 0)
 		return;
@@ -238,7 +428,7 @@ void gfx_blit(gw_surface *s, R dst, const uint8_t *rgba, int sw, int sh, Col tin
 }
 
 /* scaled copy of another surface (wallpaper) — nearest */
-void gfx_copy(gw_surface *s, R dst, const gw_surface *src)
+static void gfx_copy_raw(gw_surface *s, R dst, const gw_surface *src)
 {
 	if (g_alpha == 0)
 		return;
@@ -304,4 +494,71 @@ bool icon_draw(gw_surface *s, const char *id, float cx, float cy, float size, Co
 	}
 	gfx_blit(s, rrect(cx - size / 2, cy - size / 2, size, size), ic->rgba, ic->w, ic->h, tint);
 	return true;
+}
+
+/* ── public primitives: thin profiled wrappers over the *_raw bodies ───── */
+void gfx_fill(gw_surface *s, R rr, Col c)
+{
+	if (!gfx_prof_on()) {
+		gfx_fill_raw(s, rr, c);
+		return;
+	}
+	double t0 = gfx_now_ms();
+	gfx_fill_raw(s, rr, c);
+	gfx_prof_add("fill", gfx_now_ms() - t0);
+}
+
+void gfx_rrect(gw_surface *s, R r, float rad, Col c)
+{
+	if (!gfx_prof_on()) {
+		gfx_rrect_raw(s, r, rad, c);
+		return;
+	}
+	double t0 = gfx_now_ms();
+	gfx_rrect_raw(s, r, rad, c);
+	gfx_prof_add("rrect", gfx_now_ms() - t0);
+}
+
+void gfx_rrect_g2(gw_surface *s, R r, float rad, Grad g)
+{
+	if (!gfx_prof_on()) {
+		gfx_rrect_g2_raw(s, r, rad, g);
+		return;
+	}
+	double t0 = gfx_now_ms();
+	gfx_rrect_g2_raw(s, r, rad, g);
+	gfx_prof_add("rrect_g2", gfx_now_ms() - t0);
+}
+
+void gfx_ring(gw_surface *s, R r, float rad, float w, Col c)
+{
+	if (!gfx_prof_on()) {
+		gfx_ring_raw(s, r, rad, w, c);
+		return;
+	}
+	double t0 = gfx_now_ms();
+	gfx_ring_raw(s, r, rad, w, c);
+	gfx_prof_add("ring", gfx_now_ms() - t0);
+}
+
+void gfx_blit(gw_surface *s, R dst, const uint8_t *rgba, int sw, int sh, Col tint)
+{
+	if (!gfx_prof_on()) {
+		gfx_blit_raw(s, dst, rgba, sw, sh, tint);
+		return;
+	}
+	double t0 = gfx_now_ms();
+	gfx_blit_raw(s, dst, rgba, sw, sh, tint);
+	gfx_prof_add("blit", gfx_now_ms() - t0);
+}
+
+void gfx_copy(gw_surface *s, R dst, const gw_surface *src)
+{
+	if (!gfx_prof_on()) {
+		gfx_copy_raw(s, dst, src);
+		return;
+	}
+	double t0 = gfx_now_ms();
+	gfx_copy_raw(s, dst, src);
+	gfx_prof_add("copy", gfx_now_ms() - t0);
 }

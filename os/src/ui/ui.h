@@ -88,6 +88,12 @@ void gfx_clip(R r);        /* constrain later draws to r (scroll regions) */
 void gfx_clip_off(void);
 void gfx_clip_get(R *r);
 
+/* primitive profiler (OTV_PROF=1): per-primitive ms/calls printed by scene.c */
+int gfx_prof_on(void);
+double gfx_now_ms(void);
+void gfx_prof_add(const char *name, double ms);
+void gfx_prof_frame(void);  /* roll the per-frame primitive counters */
+void gfx_prof_dump(void);
 /* icons (PNG sprites rendered from the prototype sprite by os/tools/render-icons.cjs) */
 void icons_init(const char *dir);
 void font_init(const char *dir);   /* font dir; atlases build lazily */
