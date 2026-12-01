@@ -116,7 +116,7 @@ void act_after_change(const char *key)
 		lpop_all();
 		sv_set("input", "Home screen");
 		toast("HDMI inputs arrive in a later build", "input");
-		g_dirty = true;
+		scene_mark_dirty();
 		return;
 	}
 	if (eq(key, "sleep"))
@@ -145,7 +145,7 @@ void act_after_change(const char *key)
 		if (fb[0])
 			toast("Sound is on the TV speakers now", "speaker");
 	}
-	g_dirty = true;
+	scene_mark_dirty();
 	refresh();
 }
 
@@ -166,7 +166,7 @@ void set_opt(const char *key, const char *v)
 		char m[96];
 		snprintf(m, sizeof m, "Resolution: %s", v);
 		toast(m, "display");
-		g_dirty = true;
+		scene_mark_dirty();
 		return;
 	}
 	if (eq(key, "photoSrc") && eq(v, "Online")) {
@@ -401,7 +401,7 @@ static void picreset_close(int i)
 	sv_seti("saturation", 50);
 	sv_seti("sharpness", 50);
 	toast("Picture settings reset", "display");
-	g_dirty = true;
+	scene_mark_dirty();
 	refresh();
 }
 
@@ -514,7 +514,7 @@ static void profile_set(const char *p, const char *msg)
 {
 	sv_set("profile", p);
 	toast(msg, "user");
-	g_dirty = true;
+	scene_mark_dirty();
 	refresh();
 }
 static void prof_a(void) { profile_set("A", "Switched to Alex"); }
@@ -536,7 +536,7 @@ static void settime_close(int i)
 	char m[64];
 	snprintf(m, sizeof m, "Time set to %s", clock_str());
 	toast(m, "clock");
-	g_dirty = true;
+	scene_mark_dirty();
 	refresh();
 }
 static const DlgBtn *settime_btns(void)
@@ -561,7 +561,7 @@ static void inname_picked(const char *v)
 	else
 		snprintf(m, sizeof m, "%s is now \"%s\"", a ? a->name : "Input", v);
 	toast(m, "monitor");
-	g_dirty = true;
+	scene_mark_dirty();
 	refresh();
 }
 

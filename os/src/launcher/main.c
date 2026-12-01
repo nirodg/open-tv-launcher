@@ -79,7 +79,7 @@ static bool wall_dirty = true;
 void wall_invalidate(void)
 {
 	wall_dirty = true;
-	g_dirty = true;
+	scene_mark_dirty();
 }
 
 static inline uint32_t wall_px(uint8_t r, uint8_t g, uint8_t b)
@@ -157,11 +157,28 @@ void draw_wallpaper(gw_surface *s)
 		wall_render();
 		wall_dirty = false;
 	}
-	if (!wall_cache)
+	if (!wall_cache) {
 		gfx_clear(s, (Col){ 14, 22, 48, 255 });
-	for (int y = 0; y < OTV_H; y++)
-		memcpy(s->pix + (size_t)y * (s->stride / 4),
-		       wall_cache + (size_t)y * OTV_W, (size_t)OTV_W * 4);
+		return;
+	}
+	/* Only the part of the wallpaper inside the current clip: on a dirty-rect
+	 * repaint the rest of the surface already holds the right pixels, and
+	 * copying 8.3 MB unconditionally was 13 ms of every frame. */
+	R c;
+	gfx_clip_get(&c);
+	int x0 = (int)floorf(c.x), y0 = (int)floorf(c.y);
+	int x1 = (int)ceilf(c.x + c.w), y1 = (int)ceilf(c.y + c.h);
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > s->w) x1 = s->w;
+	if (y1 > s->h) y1 = s->h;
+	if (x1 <= x0 || y1 <= y0)
+		return;
+	size_t n = (size_t)(x1 - x0) * 4;
+	uint32_t stride = (uint32_t)(s->stride / 4);
+	for (int y = y0; y < y1; y++)
+		memcpy(s->pix + (size_t)y * stride + x0,
+		       wall_cache + (size_t)y * OTV_W + x0, n);
 }
 
 /* ── host-dev hooks (strong defs live in the hostdev backends) ─────────── */
@@ -233,12 +250,34 @@ int main(void)
 	gw_input_event ev[8];
 	float last = now_sec();
 	int anim = 0;	/* a redraw is wanted again immediately */
+
+	/* OTV_AUTOKEY=<ms>: synthesize a Right key press every <ms> so the focus
+	 * animation — and therefore the dirty-rect path — can be measured and
+	 * screenshotted without a remote in hand. */
+	int autokey_ms = 0;
+	{
+		const char *ak = getenv("OTV_AUTOKEY");
+		if (ak && *ak)
+			autokey_ms = atoi(ak);
+	}
+	float next_key = now_sec();
+	int key_dir = 1, ak_n = 0;
+
 	for (;;) {
 		float now = now_sec();
 		/* feed the host layer the real frame delta (the keyscript clock
 		 * tracks this — a fixed step drifts when draws are slow) */
 		host_tick((int)((now - last) * 1000.0f + 0.5f));
 		last = now;
+		if (autokey_ms > 0 && now >= next_key) {
+			gw_key k = key_dir > 0 ? GWK_RIGHT : GWK_LEFT;
+			scene_key(k, true, now);
+			scene_key(k, false, now);
+			/* walk back and forth over the featured row */
+			if (++ak_n % 6 == 0)
+				key_dir = -key_dir;
+			next_key = now + autokey_ms / 1000.0f;
+		}
 		/* While something is animating, do not sit in poll(): a 16 ms
 		 * timeout there is dead time on top of every frame. Idle keeps
 		 * the long wait — input wakes it instantly either way. */
@@ -257,11 +296,20 @@ int main(void)
 			anim = 0;
 			continue;
 		}
+		/* Repaint only the damaged rect when the frame allows it. The
+		 * surface is persistent, so pixels outside the rect still hold
+		 * the previous frame — a partial draw leaves it correct. */
+		R dmg;
+		int full = scene_damage(&dmg);
+		gfx_set_base_clip(dmg);
 		scene_draw(fb, now);
+		gfx_set_base_clip(rrect(0, 0, 1e6f, 1e6f));
+		gw_display_damage((int)dmg.x, (int)dmg.y, (int)dmg.w, (int)dmg.h);
 		gw_display_present();
-		gw_display_damage(0, 0, fb->w, fb->h);
+		scene_damage_done();
 		/* a fast wake means the scene wants another frame right away */
 		anim = next_wake > 0 && next_wake < 0.25f;
+		(void)full;
 	}
 	return 0;
 }

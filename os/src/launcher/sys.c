@@ -222,7 +222,7 @@ void slide_key(const char *key, int delta, int abs)
 	if (v < 0) v = 0;
 	if (v > 100) v = 100;
 	sv_seti(key, v);
-	g_dirty = true;
+	scene_mark_dirty();
 }
 
 void toggle_key(const char *key) { sv_seti(key, !svi(key)); }
@@ -941,7 +941,7 @@ static void sys_tick_speed(float now)
 			scene_refresh();
 		}
 	}
-	g_dirty = true;
+	scene_mark_dirty();
 	if (sub_active() || scene_focused()) scene_refresh();
 }
 
@@ -985,7 +985,7 @@ static void sys_tick_installs(float now)
 			scene_refresh();
 		}
 	}
-	g_dirty = true;
+	scene_mark_dirty();
 }
 
 bool install_progress(const char *id, int *pct)
@@ -1026,7 +1026,7 @@ void store_uninstall(const char *id)
 				break;
 			}
 	}
-	g_dirty = true;
+	scene_mark_dirty();
 }
 
 /* sleep timer + turn off when idle, with a one-minute warning dialog */
@@ -1184,7 +1184,7 @@ void sys_factory_reset(void)
 	busy_ssid[0] = 0; busy_bt[0] = 0; pair_id[0] = 0;
 	offwarn_open = false;
 	idle_anchor = 0;
-	g_dirty = true;
+	scene_mark_dirty();
 }
 
 void sys_init(void)

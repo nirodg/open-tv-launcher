@@ -75,9 +75,28 @@ void gfx_set_alpha(float m) { g_alpha = m; }
 float gfx_alpha(void) { return g_alpha; }
 
 /* draw clip (scroll regions); everything honours it — starts full-screen */
-static R g_clip = { 0, 0, OTV_W, OTV_H };
-void gfx_clip(R r) { g_clip = r; }
-void gfx_clip_off(void) { g_clip = rrect(0, 0, 1e6f, 1e6f); }
+/* Two clips: the base clip is the frame's damage rect (set once per frame by
+ * the main loop), the working clip is what screens set with gfx_clip(). A
+ * screen clip is intersected with the base, so a partial repaint can never
+ * spill outside the damaged area, and gfx_clip_off() restores the base rather
+ * than the whole surface. */
+static R g_base = { 0, 0, 1e6f, 1e6f };
+static R g_clip = { 0, 0, 1e6f, 1e6f };
+
+static R r_isect(R a, R b)
+{
+	float x0 = a.x > b.x ? a.x : b.x;
+	float y0 = a.y > b.y ? a.y : b.y;
+	float x1 = a.x + a.w < b.x + b.w ? a.x + a.w : b.x + b.w;
+	float y1 = a.y + a.h < b.y + b.h ? a.y + a.h : b.y + b.h;
+	if (x1 < x0) x1 = x0;
+	if (y1 < y0) y1 = y0;
+	return rrect(x0, y0, x1 - x0, y1 - y0);
+}
+
+void gfx_set_base_clip(R r) { g_base = r; g_clip = r; }
+void gfx_clip(R r) { g_clip = r_isect(r, g_base); }
+void gfx_clip_off(void) { g_clip = g_base; }
 void gfx_clip_get(R *r) { *r = g_clip; }
 static inline void clip_x0(int *v) { if (*v < (int)g_clip.x) *v = (int)g_clip.x; }
 static inline void clip_y0(int *v) { if (*v < (int)g_clip.y) *v = (int)g_clip.y; }

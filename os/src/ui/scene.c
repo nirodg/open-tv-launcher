@@ -80,7 +80,7 @@ void toast(const char *msg, const char *icon)
 	snprintf(gtoast.icon, sizeof(gtoast.icon), "%s", icon ? icon : "check");
 	gtoast.until = scene_now() + 2.2f;
 	gtoast.on = true;
-	g_dirty = true;
+	scene_mark_dirty();
 }
 
 bool toast_on(void) { return gtoast.on && scene_now() < gtoast.until; }
@@ -91,9 +91,36 @@ void hud_show(void)
 {
 	hud_until = scene_now() + 1.5f;
 	hud_on = true;
-	g_dirty = true;
+	scene_mark_dirty();
 }
 bool hud_on_now(void) { return hud_on && scene_now() < hud_until; }
+
+/* ── damage tracking ─────────────────────────────────────────────────────
+ * The launcher draws into a persistent CPU surface, so a frame only has to
+ * repaint what changed. Two levels:
+ *   - scene_mark_dirty(): anything can have changed -> full repaint.
+ *   - the focus animation in tick_fps(): only the animating nodes' rects.
+ * When only the second kind happened, the frame is clipped to the union of
+ * those rects and the display backend uploads just those rows. */
+static bool dmg_any;    /* something changed since the last frame */
+static bool dmg_full;   /* the whole surface must be repainted */
+static R dmg_r;
+
+static void dmg_union(R r)
+{
+	if (dmg_full)
+		return;
+	if (!dmg_any) {
+		dmg_r = r;
+		dmg_any = true;
+		return;
+	}
+	float x0 = dmg_r.x < r.x ? dmg_r.x : r.x;
+	float y0 = dmg_r.y < r.y ? dmg_r.y : r.y;
+	float x1 = dmg_r.x + dmg_r.w > r.x + r.w ? dmg_r.x + dmg_r.w : r.x + r.w;
+	float y1 = dmg_r.y + dmg_r.h > r.y + r.h ? dmg_r.y + dmg_r.h : r.y + r.h;
+	dmg_r = rrect(x0, y0, x1 - x0, y1 - y0);
+}
 
 /* ── time base ─────────────────────────────────────────────────────────── */
 static float g_now;
@@ -147,6 +174,8 @@ void lnode_menu(FNode *f, const char *m)
 
 void lclear(Layer *L)
 {
+	dmg_any = true;
+	dmg_full = true;	/* node set changes: anything could move */
 	L->ncnt = 0;
 	L->focus = -1;
 	L->mem[0] = 0;
@@ -158,6 +187,7 @@ void lpush(Layer *L)
 {
 	if (nlayers >= MAX_LAYERS)
 		return;
+	scene_mark_dirty();
 	L->focus = -1;
 	L->enter_t0 = g_now;
 	layers[nlayers++] = L;
@@ -172,6 +202,7 @@ void lpop(void)
 {
 	if (!nlayers)
 		return;
+	scene_mark_dirty();
 	nlayers--;
 	lrestore(nlayers ? layers[nlayers - 1] : scr,
 		 nlayers ? layers[nlayers - 1]->mem : mem_get(screen_key_of(cur_id, cur_p)));
@@ -217,6 +248,7 @@ static void focus_apply(Layer *L, int idx)
 	}
 
 	/* scrollIntoViewSmart: keep the node inside the scroll region (+margin) */
+	int old_scroll = L->scroll_y;
 	if (L->content_h > 0 && L->sreg.w > 0) {
 		float m = 60;
 		float t = f->r.y - L->scroll_y;
@@ -230,10 +262,15 @@ static void focus_apply(Layer *L, int idx)
 		if (L->scroll_y < 0) L->scroll_y = 0;
 		if (L->scroll_y > max_scroll) L->scroll_y = max_scroll;
 	}
+	/* content scrolled: every node moved, the small focus rects are not
+	 * enough to describe that */
+	if (L->scroll_y != old_scroll)
+		scene_mark_dirty();
 }
 
 void lrestore(Layer *L, const char *key)
 {
+	scene_mark_dirty();
 	int idx = -1;
 	if (key)
 		for (int i = 0; i < L->ncnt && idx < 0; i++)
@@ -285,7 +322,7 @@ void scene_pointer(int x, int y, bool down, bool right, float now)
 	if (ptr_x < 0 || x != (int)ptr_x || y != (int)ptr_y) {
 		ptr_x = x;
 		ptr_y = y;
-		g_dirty = true;
+		scene_mark_dirty();
 	}
 	if (!strcmp(cur_id, "standby")) {
 		if (down)
@@ -466,8 +503,13 @@ void scene_refresh(void)
 	lrestore(scr, k[0] ? k : NULL);
 }
 
-bool g_dirty;
-void scene_request_redraw(void) { g_dirty = true; }
+void scene_mark_dirty(void)
+{
+	dmg_any = true;
+	dmg_full = true;
+}
+
+void scene_request_redraw(void) { scene_mark_dirty(); }
 
 /* ── keys ──────────────────────────────────────────────────────────────── */
 static bool ok_down;
@@ -559,7 +601,16 @@ static void tick_fps(Layer *L, float dt)
 			else f->fp -= rate * dt;
 			if (f->fp > 1) f->fp = 1;
 			if (f->fp < 0) f->fp = 0;
-			g_dirty = true;
+			/* The only sub-rect repaint: the node scales by up to
+			 * 1+0.10*fp from its centre and draw_focus_ring adds a
+			 * glow that reaches ~20 px out. Both nodes of a move
+			 * animate (the old one back to 0), so the union covers
+			 * the old and the new focus. */
+			R r = f->r;
+			r.y -= (float)L->scroll_y;
+			float mx = r.w * 0.06f + 26, my = r.h * 0.06f + 26;
+			dmg_union(rrect(r.x - mx, r.y - my, r.w + 2 * mx,
+					r.h + 2 * my));
 		}
 	}
 }
@@ -585,32 +636,32 @@ void scene_tick(float now)
 	(void)h; (void)s; (void)wd; (void)day; (void)mon; (void)year;
 	if (m != last_min) {
 		last_min = m;
-		g_dirty = true;
+		scene_mark_dirty();
 	}
 	for (int i = 0; i <= nlayers; i++)
 		if (i == 0) tick_fps(scr, dt);
 		else tick_fps(layers[i - 1], dt);
 	if (gtoast.on && now >= gtoast.until) {
 		gtoast.on = false;
-		g_dirty = true;
+		scene_mark_dirty();
 	}
 	if (hud_on && now >= hud_until) {
 		hud_on = false;
-		g_dirty = true;
+		scene_mark_dirty();
 	}
 	/* per-screen tick (self-driven animations, e.g. the player) */
 	const Screen *S = screen_by_id(cur_id);
 	if (S && S->tick)
 		S->tick(now);
 	if (enter_t0 >= 0 && now - enter_t0 < 0.3f)
-		g_dirty = true;
+		scene_mark_dirty();
 	sys_tick(now); /* wifi/bt/update busy state machines (sys.c) */
 }
 
-void scene_mark_dirty(void) { g_dirty = true; }
-
 static int bench = -1;
 
+/* Should the loop draw this frame? The damage is left in place for
+ * scene_damage() and cleared by scene_damage_done() after presenting. */
 bool scene_dirty(float now, float *next_wake)
 {
 	(void)now;
@@ -620,18 +671,46 @@ bool scene_dirty(float now, float *next_wake)
 	if (bench < 0)
 		bench = getenv("OTV_BENCH") != NULL;
 	if (bench) {
-		g_dirty = false;
 		*next_wake = 0.016f;
 		return true;
 	}
-	if (g_dirty) {
-		g_dirty = false;
+	if (dmg_any) {
 		*next_wake = 0.016f;
 		return true;
 	}
 	if (toast_on() || hud_on_now())
 		*next_wake = 0.25f;
 	return false;
+}
+
+/* What must be repainted this frame. Returns true when the whole surface
+ * needs a repaint (and fills *out with the full rect), false when only the
+ * returned rect is dirty. */
+bool scene_damage(R *out)
+{
+	if (bench || dmg_full || !dmg_any) {
+		*out = rrect(0, 0, OTV_W, OTV_H);
+		return true;
+	}
+	float x0 = floorf(dmg_r.x), y0 = floorf(dmg_r.y);
+	float x1 = ceilf(dmg_r.x + dmg_r.w), y1 = ceilf(dmg_r.y + dmg_r.h);
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > OTV_W) x1 = OTV_W;
+	if (y1 > OTV_H) y1 = OTV_H;
+	/* a tiny rect is not worth a second upload or a second present path */
+	if (x1 - x0 < 4 || y1 - y0 < 4) {
+		*out = rrect(0, 0, OTV_W, OTV_H);
+		return true;
+	}
+	*out = rrect(x0, y0, x1 - x0, y1 - y0);
+	return false;
+}
+
+void scene_damage_done(void)
+{
+	dmg_any = false;
+	dmg_full = false;
 }
 
 /* ── effects (applyEffects): backlight dim, night light, colour temp ───── */
@@ -789,6 +868,7 @@ void scene_draw(gw_surface *s, float now)
 {
 	double t0 = prof_on() ? prof_ms() : 0, t1;
 
+	gfx_clip_off();	/* start every frame at the base (damage) clip */
 	draw_wallpaper(s);
 	t1 = prof_on() ? prof_ms() : 0;
 	if (prof_on())
@@ -837,6 +917,7 @@ void scene_draw(gw_surface *s, float now)
 		prof.effects = t1 - t0;
 
 	cursor_draw(s); /* the pointer is ours to draw (tablet devices) */
+	gfx_clip_off();
 	if (!prof_on())
 		return;
 	gfx_prof_frame();

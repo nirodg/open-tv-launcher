@@ -87,6 +87,9 @@ void gfx_copy(gw_surface *s, R dst, const gw_surface *src); /* scaled copy */
 void gfx_clip(R r);        /* constrain later draws to r (scroll regions) */
 void gfx_clip_off(void);
 void gfx_clip_get(R *r);
+/* the frame's damage rect: set once per frame by the main loop; gfx_clip()
+ * intersects with it and gfx_clip_off() restores it */
+void gfx_set_base_clip(R r);
 
 /* primitive profiler (OTV_PROF=1): per-primitive ms/calls printed by scene.c */
 int gfx_prof_on(void);
@@ -174,7 +177,12 @@ bool scene_in_layers(void);
 void scene_effects(gw_surface *s); /* backlight dim / night light / colour temp */
 float scene_now(void);
 void scene_request_redraw(void);
-extern bool g_dirty;
+/* Damage tracking. scene_mark_dirty() invalidates the whole surface;
+ * scene_damage() returns the rect this frame must repaint (true = full
+ * screen). scene_damage_done() clears the damage after the frame is
+ * presented. */
+bool scene_damage(R *out);
+void scene_damage_done(void);
 bool toast_on(void);
 const char *toast_msg(void);
 const char *toast_icon(void);
