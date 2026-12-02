@@ -40,3 +40,7 @@ float gw_now(void)
 	return (float)(ts.tv_sec - t0.tv_sec) +
 	       (float)(ts.tv_nsec - t0.tv_nsec) / 1e9f;
 }
+
+/* Weak: backends without a platform watchdog (host/guest) use this no-op.
+ * The MB230 gateway provides a strong override that kicks the STBC WDT. */
+__attribute__((weak)) void gw_wdt_kick(void) {}

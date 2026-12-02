@@ -185,27 +185,29 @@ void draw_wallpaper(gw_surface *s)
 __attribute__((weak)) void host_tick(int ms) { (void)ms; }
 __attribute__((weak)) void host_shot(const char *name) { (void)name; }
 
-/* ── heartbeat (freeze watchdog) ──────────────────────────────────────────
- * When OTV_HEARTBEAT=<path> is set, the main loop re-touches the file about
- * once a second. A watchdog on the device (mb230-gateway/watchdog.sh) treats
- * a stale heartbeat as a frozen UI — the loop blocked on I/O (e.g. a network
- * call after a WiFi toggle) instead of returning to poll — and kills the
- * launcher so the supervisor restarts it. */
+/* ── keepalive (freeze heartbeat + platform WDT) ─────────────────────────
+ * Once a second the main loop re-touches OTV_HEARTBEAT (so mb230-gateway/
+ * watchdog.sh can tell a frozen UI from an idle one) and kicks the platform
+ * watchdog (gw_wdt_kick — no-op on host/guest, STBC FreshWDT on the MB230).
+ * If the loop blocks (e.g. a network call after a WiFi toggle), both stop:
+ * the shell watchdog force-restarts the launcher, and the platform WDT would
+ * eventually reset the TV if the launcher is the only keeper. */
 static const char *g_hb_path;
 static float g_hb_last;
 
 static void heartbeat(float now)
 {
-	if (!g_hb_path)
-		return;
 	if (now - g_hb_last < 1.0f)
 		return;
 	g_hb_last = now;
-	FILE *f = fopen(g_hb_path, "w");
-	if (f) {
-		fputs("alive\n", f);
-		fclose(f);
+	if (g_hb_path) {
+		FILE *f = fopen(g_hb_path, "w");
+		if (f) {
+			fputs("alive\n", f);
+			fclose(f);
+		}
 	}
+	gw_wdt_kick();
 }
 
 /* ── engine clock: monotonic seconds, relative to process start.

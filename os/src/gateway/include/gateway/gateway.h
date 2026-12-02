@@ -89,6 +89,12 @@ int  gw_audio_offload_active(void);           /* 1 while the DSP is held */
 int  gw_audio_offload_reset(void);            /* flush + restart (seek) */
 void gw_audio_offload_close(void);
 
+/* ── Platform watchdog ──────────────────────────────────────────────────
+ * Kick the platform WDT so the TV doesn't reset while we run. Backends with
+ * no watchdog (host/guest) use the weak no-op in gateway/time.c; the MB230
+ * gateway overrides it with a real STBC FreshWDT ioctl on /dev/video28. */
+void gw_wdt_kick(void);
+
 /* ── Host dev-iteration hooks (host-only backends implement these; the OS
  *    build links stubs from main.c — see gateway/hostdev/) ────────────── */
 void host_tick(int ms);              /* advance the scripted-input clock */
