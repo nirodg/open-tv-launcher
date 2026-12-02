@@ -185,6 +185,29 @@ void draw_wallpaper(gw_surface *s)
 __attribute__((weak)) void host_tick(int ms) { (void)ms; }
 __attribute__((weak)) void host_shot(const char *name) { (void)name; }
 
+/* ── heartbeat (freeze watchdog) ──────────────────────────────────────────
+ * When OTV_HEARTBEAT=<path> is set, the main loop re-touches the file about
+ * once a second. A watchdog on the device (mb230-gateway/watchdog.sh) treats
+ * a stale heartbeat as a frozen UI — the loop blocked on I/O (e.g. a network
+ * call after a WiFi toggle) instead of returning to poll — and kills the
+ * launcher so the supervisor restarts it. */
+static const char *g_hb_path;
+static float g_hb_last;
+
+static void heartbeat(float now)
+{
+	if (!g_hb_path)
+		return;
+	if (now - g_hb_last < 1.0f)
+		return;
+	g_hb_last = now;
+	FILE *f = fopen(g_hb_path, "w");
+	if (f) {
+		fputs("alive\n", f);
+		fclose(f);
+	}
+}
+
 /* ── engine clock: monotonic seconds, relative to process start.
  * Kept small on purpose: float32 of CLOCK_MONOTONIC-absolute loses all
  * sub-60ms precision on long-uptime machines (ULP grows with the value). */
@@ -226,6 +249,8 @@ int main(void)
 	snprintf(dir, sizeof dir, "%s", env && env[0] ? env : "/usr/share/otv/icons");
 	icons_init(dir);
 
+	g_hb_path = getenv("OTV_HEARTBEAT");
+
 	if (gw_display_open() != 0) {
 		fprintf(stderr, "otv: no display\n");
 		return 1;
@@ -265,6 +290,7 @@ int main(void)
 
 	for (;;) {
 		float now = now_sec();
+		heartbeat(now);
 		/* feed the host layer the real frame delta (the keyscript clock
 		 * tracks this — a fixed step drifts when draws are slow) */
 		host_tick((int)((now - last) * 1000.0f + 0.5f));
